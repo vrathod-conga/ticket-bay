@@ -5,6 +5,30 @@ describe("serviceFee", () => {
   it("charges 3% on a normal order", () => {
     expect(serviceFee(10000)).toBe(300);
   });
+
+  it("charges the 100-cent minimum on a small order", () => {
+    expect(serviceFee(1000)).toBe(100);
+  });
+
+  it("charges the minimum when 3% comes to 99 cents", () => {
+    expect(serviceFee(3300)).toBe(100);
+  });
+
+  it("charges 3% once it reaches the minimum", () => {
+    expect(serviceFee(3333)).toBe(100);
+  });
+
+  it("caps the fee at 2000 cents on a large order", () => {
+    expect(serviceFee(100000)).toBe(2000);
+  });
+
+  it("caps the fee when 3% comes to 2001 cents", () => {
+    expect(serviceFee(66700)).toBe(2000);
+  });
+
+  it("charges 3% up to the cap", () => {
+    expect(serviceFee(66666)).toBe(2000);
+  });
 });
 
 describe("vatPortion", () => {
