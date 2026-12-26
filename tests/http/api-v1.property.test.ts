@@ -595,7 +595,7 @@ describe("4. any request", () => {
         expect(r.headers.get("content-type") ?? "", `${r.status} ${r.text}`).toMatch(/^application\/json/);
         if (q.method !== "HEAD") expect(r.isJson, `${r.status} ${r.text}`).toBe(true);
       }),
-      runs(300),
+      runs(2000),
     );
   }, 120_000);
 });
