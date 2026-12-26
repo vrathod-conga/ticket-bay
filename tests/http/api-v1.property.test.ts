@@ -21,11 +21,17 @@
 //     at the payment provider (charges − refunds) equals what the live orders
 //     hold (totals − refunds); a reused Idempotency-Key never makes a second
 //     order. A failing sequence shrinks to its fewest steps.
+//  4. Below 500, always JSON. Whatever request comes in — any method, any
+//     path under /api/v1 (known endpoints, odd ids, broken percent-encoding,
+//     a trailing slash), any key or none, any body, any clock — the answer's
+//     status is below 500 and its body is JSON (a HEAD answer has no body:
+//     its content-type says JSON).
 //
 // Every run picks a new random seed, so every run tries different requests.
 // A failure prints its seed next to the shrunk counterexample; FC_SEED=<n>
 // replays that exact run.
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from "vitest";
+import { METHODS as NODE_METHODS } from "node:http";
 import fc from "fast-check";
 import { like } from "drizzle-orm";
 import type { Auth } from "../../src/auth/auth";
@@ -487,4 +493,109 @@ describe("3. stateful sequences", () => {
       runs(30),
     );
   }, 180_000);
+});
+
+// ---- 4. Any request: below 500, always JSON ----------------------------------
+
+const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+/** The other methods Node's HTTP server lets through (PROPFIND, PURGE, QUERY…); a Request cannot carry CONNECT, TRACE or TRACK. */
+const OTHER_METHODS = NODE_METHODS.filter((m) => !METHODS.includes(m) && !["CONNECT", "TRACE", "TRACK"].includes(m));
+type Auth4 = "none" | "read-write" | "read" | "garbage";
+
+/** Printable ASCII: what a header value may hold (the Headers class refuses CR, LF and NUL). */
+const headerText = fc.string({ unit: fc.integer({ min: 0x20, max: 0x7e }).map((c) => String.fromCharCode(c)), maxLength: 120 });
+
+/** "." and ".." (encoded or not) walk the URL out of /api/v1: the request would never reach the API. */
+const isDotSegment = (s: string) => /^(\.|%2e){1,2}$/i.test(s);
+
+/**
+ * One path segment: a name the API knows, an id, a number, any text (encoded),
+ * or raw percent-encoding, valid or not. Never empty: Next itself answers a
+ * path with repeated slashes ("/api/v1//events") with a plain-text 308, in
+ * base-server.js before any app code runs, so no app change can make it JSON.
+ */
+const segment = (eventId: string) =>
+  fc.oneof(
+    fc.constantFrom("events", "quote", "orders", "cancel", eventId, "v2"),
+    fc.oneof(fc.nat(), fc.bigInt({ min: 0n, max: 10n ** 30n }), fc.integer({ min: -1000, max: 0 })).map(String),
+    fc.string({ minLength: 1, maxLength: 30 }).map(encodeURIComponent),
+    fc.constantFrom("%", "%E0%A4%A", "%zz", "%00", "%2F", "%C0%AF", "%F0%9F%8E%AB"),
+  ).filter((s) => !isDotSegment(s));
+
+const anyBody = (eventId: string) =>
+  fc.oneof(
+    fc.constant(undefined),
+    fc.jsonValue().map((v) => JSON.stringify(v)),
+    fc
+      .record(
+        {
+          eventId: fc.oneof({ weight: 4, arbitrary: fc.constant(eventId) }, fc.string({ maxLength: 20 }), fc.jsonValue()),
+          tickets: fc.oneof({ weight: 4, arbitrary: fc.integer({ min: -5, max: 60 }) }, fc.double(), fc.string({ maxLength: 5 }), fc.jsonValue()),
+          code: fc.oneof(fc.string({ maxLength: 50 }), fc.constantFrom("WELCOME10", " WELCOME10 ", ""), fc.jsonValue()),
+        },
+        { requiredKeys: ["eventId", "tickets"] },
+      )
+      .map((v) => JSON.stringify(v)),
+    fc.record({ eventId: fc.constant(eventId), tickets: fc.integer({ min: 1, max: 50 }) }, { requiredKeys: [] }).map((v) => JSON.stringify(v)),
+    fc.string({ maxLength: 200 }),
+  );
+
+interface AnyRequest {
+  method: string;
+  path: string;
+  auth: Auth4;
+  garbageAuth: string;
+  idempotencyKey: string | undefined;
+  contentType: string | undefined;
+  body: string | undefined;
+  nowMs: number | undefined;
+}
+
+const anyRequest = (eventId: string): fc.Arbitrary<AnyRequest> =>
+  fc
+    .record({
+      // POST and GET most: they are the methods that reach the services
+      method: fc.oneof({ weight: 6, arbitrary: fc.constant("POST") }, { weight: 2, arbitrary: fc.constant("GET") }, fc.constantFrom(...METHODS), fc.constantFrom(...OTHER_METHODS)),
+      // mostly the real endpoints, with any id in them; sometimes any path at all
+      segments: fc.oneof(
+        { weight: 4, arbitrary: fc.constantFrom<string[]>(["events"], ["quote"], ["orders"]) },
+        { weight: 4, arbitrary: segment(eventId).map((id) => ["events", id]) },
+        { weight: 4, arbitrary: segment(eventId).map((id) => ["orders", id, "cancel"]) },
+        { weight: 1, arbitrary: fc.array(segment(eventId), { maxLength: 5 }) },
+      ),
+      trailingSlash: fc.oneof({ weight: 4, arbitrary: fc.constant(false) }, fc.constant(true)),
+      query: fc.option(fc.string({ maxLength: 20 }).map(encodeURIComponent), { nil: undefined }),
+      auth: fc.oneof({ weight: 4, arbitrary: fc.constant<Auth4>("read-write") }, fc.constantFrom<Auth4>("none", "read", "garbage")),
+      garbageAuth: fc.oneof(headerText, headerText.map((s) => `Bearer tb_${s}`), fc.constant("Bearer")),
+      idempotencyKey: fc.option(headerText, { nil: undefined, freq: 4 }),
+      contentType: fc.option(fc.oneof(fc.constantFrom("application/json", "text/plain", "multipart/form-data"), headerText), { nil: undefined }),
+      body: anyBody(eventId),
+      nowMs: fc.option(fc.oneof(fc.integer({ min: NOW - 400 * DAY, max: NOW + 400 * DAY }), fc.double(), fc.maxSafeNat()), { nil: undefined }),
+    })
+    .map(({ segments, trailingSlash, query, ...r }) => {
+      const path = `/api/v1${segments.length ? "/" : ""}${segments.join("/")}${trailingSlash ? "/" : ""}${query === undefined ? "" : `?q=${query}`}`;
+      const req = { ...r, path, body: r.method === "GET" || r.method === "HEAD" ? undefined : r.body };
+      return shown(req, `${req.method} ${path} auth=${req.auth === "garbage" ? JSON.stringify(req.garbageAuth) : req.auth} idempotency-key=${JSON.stringify(req.idempotencyKey)} content-type=${JSON.stringify(req.contentType)} now=${req.nowMs} body=${JSON.stringify(req.body)}`);
+    });
+
+describe("4. any request", () => {
+  it("is always answered below 500, and always in JSON", async () => {
+    const anna = await customer(auth, "Anna");
+    const ev = await venue(t.db, { id: uniqueId("ev"), startsAtMs: NOW + 40 * DAY, totalSeats: 100, seatsSold: 0 });
+    await fc.assert(
+      fc.asyncProperty(anyRequest(ev.id), async (q) => {
+        const headers: Record<string, string> = {};
+        if (q.auth === "read-write" || q.auth === "read") Object.assign(headers, bearer((await scopedKey(auth, anna.id, q.auth)).key));
+        if (q.auth === "garbage") headers.authorization = q.garbageAuth;
+        if (q.idempotencyKey !== undefined) headers["idempotency-key"] = q.idempotencyKey;
+        if (q.contentType !== undefined) headers["content-type"] = q.contentType;
+        const r = await call({ method: q.method, path: q.path, rawBody: q.body, headers, nowMs: q.nowMs });
+
+        expect(r.status, r.text).toBeLessThan(500);
+        expect(r.headers.get("content-type") ?? "", `${r.status} ${r.text}`).toMatch(/^application\/json/);
+        if (q.method !== "HEAD") expect(r.isJson, `${r.status} ${r.text}`).toBe(true);
+      }),
+      runs(300),
+    );
+  }, 120_000);
 });

@@ -13,5 +13,8 @@ export default function config(phase: string): NextConfig {
     // CLAUDE.md and .claude/ belong to the course, not to Next's generator.
     agentRules: false,
     devIndicators: false,
+    // Next's trailing-slash redirect answers in plain text; proxy.ts does it
+    // instead, so the REST API can answer "/api/v1/events/" in JSON.
+    skipTrailingSlashRedirect: true,
   };
 }

@@ -8,11 +8,21 @@
 import { NextRequest } from "next/server";
 import { afterAll, beforeAll } from "vitest";
 import { TEST_CLOCK_COOKIE } from "../../lib/clock";
+import nextConfig from "../../next.config";
 import { config as proxyConfig, proxy } from "../../proxy";
 
 export const BASE_URL = "http://localhost:3000";
 
 type RouteModule = Record<string, unknown>;
+
+/** The methods an app route can export; Next answers any other method with an empty 400 (isHTTPMethod in next/dist/server/web/http). */
+const NEXT_HTTP_METHODS = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "DELETE", "PATCH"];
+
+/** Whether next.config.ts leaves the trailing-slash redirect to the proxy. */
+const skipTrailingSlashRedirect = nextConfig("phase-production-server").skipTrailingSlashRedirect === true;
+
+/** Next's own redirect, sent before the proxy runs: a 308 whose body is the new URL as plain text. */
+const nextRedirect = (to: string) => new Response(to, { status: 308, headers: { location: to, refresh: `0;url=${to}` } });
 
 /** The route files under app/api/v1, as Next.js matches them: static and [id] segments first, the catch-all last. */
 export const ROUTE_FILES = [
@@ -71,7 +81,11 @@ function route(segments: string[]): { module: RouteModule; params: Record<string
 export async function fetchApi(req: Request): Promise<Response> {
   const url = new URL(req.url);
   if (!url.pathname.startsWith("/api/v1")) throw new Error(`not an API path: ${url.pathname}`);
-  if (!proxyConfig.matcher.includes("/api/v1/:path*")) throw new Error("proxy.ts no longer runs for /api/v1");
+  if (!proxyConfig.matcher.includes("/((?!_next/).*)")) throw new Error("proxy.ts no longer runs for every path");
+  // Before the proxy, Next redirects a path with repeated slashes (always, in
+  // base-server.js) and one with a trailing slash (unless skipTrailingSlashRedirect).
+  if (url.pathname.includes("//")) return nextRedirect(url.pathname.replace(/\/{2,}/g, "/") + url.search);
+  if (url.pathname.endsWith("/") && !skipTrailingSlashRedirect) return nextRedirect(url.pathname.slice(0, -1) + url.search);
   // The proxy answers first; NextResponse.next() means "go on to the route".
   const early = proxy(new NextRequest(req.url, { method: req.method, headers: req.headers })); // the proxy never reads the body
   if (early.headers.get("x-middleware-next") !== "1") return early;
@@ -82,6 +96,7 @@ export async function fetchApi(req: Request): Promise<Response> {
     // What `next start` answers when it cannot decode the path into params.
     return new Response("Internal Server Error", { status: 500, headers: { "content-type": "text/plain" } });
   }
+  if (!NEXT_HTTP_METHODS.includes(req.method)) return new Response(null, { status: 400 });
   const { module, params } = route(segments);
   const handler = module[req.method] as ((r: Request, ctx: { params: Promise<unknown> }) => Promise<Response>) | undefined;
   if (handler) return handler(req, { params: Promise.resolve(params) });
