@@ -45,6 +45,20 @@ export async function submitSignIn(page: Page, user: E2EUser) {
 }
 
 /**
+ * Fills in the create-account form the page is showing and submits it. Better
+ * Auth signs the new account in at once; the form then sends the browser on
+ * to `next`.
+ */
+export async function submitSignUp(page: Page, user: E2EUser) {
+  await expect(page.getByRole("heading", { name: "Create your account" })).toBeVisible();
+  await page.setExtraHTTPHeaders({ "x-forwarded-for": clientIp() });
+  await page.getByLabel("Name").fill(user.name);
+  await page.getByLabel("Email").fill(user.email);
+  await page.getByLabel("Password").fill(E2E_PASSWORD);
+  await page.getByRole("button", { name: "Create account" }).click();
+}
+
+/**
  * Signs in through the real /sign-in page and waits until the browser is back
  * on `next` and its link prefetches are done. The home page prefetches every
  * event; a spec that navigates on at once aborts them mid-render, and the

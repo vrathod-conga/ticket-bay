@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -10,7 +10,6 @@ import { authClient } from "@/lib/auth-client";
 import { FormError } from "./auth-card";
 
 export function SignInForm({ next, mode }: { next: string; mode: "sign-in" | "sign-up" }) {
-  const router = useRouter();
   const search = useSearchParams().toString();
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -29,8 +28,9 @@ export function SignInForm({ next, mode }: { next: string; mode: "sign-in" | "si
       setPending(false);
       return;
     }
-    router.push(next);
-    router.refresh();
+    // Signed-out prefetches (e.g. /orders → /sign-in) are cached in the client
+    // router; a full load starts the signed-in session from a clean cache.
+    window.location.assign(next);
   }
 
   const other = mode === "sign-in" ? "/sign-up" : "/sign-in";
